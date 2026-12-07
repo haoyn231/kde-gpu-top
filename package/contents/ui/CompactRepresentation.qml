@@ -1,13 +1,7 @@
 // SPDX-FileCopyrightText: 2026 haoyn231
 // SPDX-License-Identifier: MIT
 //
-// 面板上的紧凑显示：图标 + GPU 负载 + 显存占用。
-//
-// 两个坑（kde-perfmon 里也踩过）：
-//   1. 面板是按 Layout 附加属性给 applet 分格子的。只写 implicitWidth/implicitHeight
-//      时，Plasma 会退回"一个图标大小"的槽位，内容就溢出到旁边的时钟/托盘上。
-//   2. 不要用铺满整块的 MouseArea 接管点击：那会吞掉按下事件，编辑模式下就拖不动。
-//      改用 TapHandler（默认 DragThreshold 策略），点击生效、拖动仍然交给面板。
+// 面板上的紧凑显示：图标 + GPU 负载 + 显存/共享内存占用。
 
 import QtQuick
 import QtQuick.Layouts
@@ -23,6 +17,8 @@ Item {
     property real vramPercent: 0
     property string vramText: ""
     property bool ready: false
+    property bool suspended: false
+    property bool sharedOnly: false
     property bool showIcon: true
     property bool showLoad: true
     property bool showVram: true
@@ -31,10 +27,12 @@ Item {
 
     readonly property color textColor: Kirigami.Theme.textColor
     readonly property color dimColor: Qt.rgba(textColor.r, textColor.g, textColor.b, 0.5)
-    readonly property color loadColor: gfxLoad >= 90 ? Kirigami.Theme.negativeTextColor
-                                     : (gfxLoad >= 70 ? Kirigami.Theme.neutralTextColor : textColor)
-    readonly property color vramColor: vramPercent >= 90 ? Kirigami.Theme.negativeTextColor
-                                     : (vramPercent >= 75 ? Kirigami.Theme.neutralTextColor : textColor)
+    readonly property color loadColor: suspended ? dimColor
+                                     : (gfxLoad >= 90 ? Kirigami.Theme.negativeTextColor
+                                        : (gfxLoad >= 70 ? Kirigami.Theme.neutralTextColor : textColor))
+    readonly property color vramColor: suspended ? dimColor
+                                     : (vramPercent >= 90 ? Kirigami.Theme.negativeTextColor
+                                        : (vramPercent >= 75 ? Kirigami.Theme.neutralTextColor : textColor))
     readonly property int iconSize: Kirigami.Units.iconSizes.small
 
     implicitWidth: metrics.implicitWidth + Kirigami.Units.smallSpacing * 2
@@ -51,8 +49,10 @@ Item {
     Layout.maximumHeight: implicitHeight
 
     Accessible.name: ready
-        ? qsTr("GPU %1%，显存 %2").arg(Math.round(gfxLoad)).arg(vramText)
-        : qsTr("AMD GPU 监视器")
+        ? (suspended
+            ? qsTr("GPU 休眠中")
+            : qsTr("GPU %1%，%2 %3").arg(Math.round(gfxLoad)).arg(sharedOnly ? qsTr("共享内存") : qsTr("显存")).arg(vramText))
+        : qsTr("GPU 监视器")
     Accessible.role: Accessible.Button
 
     GridLayout {
@@ -67,27 +67,26 @@ Item {
             visible: compact.showIcon || compact.showLoad
             iconSource: compact.showIcon ? "computer-symbolic" : ""
             label: compact.showLoad ? "GPU" : ""
-            valueText: compact.ready ? Math.round(compact.gfxLoad) + "%" : "—"
+            valueText: !compact.ready ? "—" : (compact.suspended ? "Zzz" : Math.round(compact.gfxLoad) + "%")
             valueColor: compact.ready ? compact.loadColor : compact.dimColor
             sortKey: "gfx"
         }
 
         Metric {
-            visible: compact.showVram
-            label: "VRAM"
+            visible: compact.showVram && !compact.suspended
+            label: compact.sharedOnly ? "MEM" : "VRAM"
             valueText: compact.ready ? compact.vramText : "—"
             valueColor: compact.ready ? compact.vramColor : compact.dimColor
             sortKey: "vram"
         }
     }
 
-    // 横向时按"组"分列（图标+GPU 是一组，显存是一组）；竖向时一行一组
     readonly property int groups: {
         let count = 0;
         if (showIcon || showLoad) {
             ++count;
         }
-        if (showVram) {
+        if (showVram && !suspended) {
             ++count;
         }
         return count;
@@ -127,7 +126,7 @@ Item {
         Text {
             text: metric.valueText
             color: metric.valueColor
-            font.features: ({ "tnum": 1 })      // 等宽数字，刷新时不左右跳
+            font.features: ({ "tnum": 1 })
             Layout.alignment: Qt.AlignVCenter
         }
 

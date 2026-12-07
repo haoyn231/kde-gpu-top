@@ -7,10 +7,10 @@
 
 set -euo pipefail
 
-PLUGIN_ID="org.hao.amdgputop"
+PLUGIN_ID="org.hao.gputop"
 TARGET_ROOT="${XDG_DATA_HOME:-$HOME/.local/share}/plasma/plasmoids"
 TARGET_DIR="$TARGET_ROOT/$PLUGIN_ID"
-SCRIPT="$TARGET_DIR/contents/scripts/amdgpu-topd.py"
+SCRIPT="$TARGET_DIR/contents/scripts/gpu-topd.py"
 
 if [[ -x "$SCRIPT" ]]; then
     "$SCRIPT" --stop >/dev/null 2>&1 || true
@@ -21,9 +21,9 @@ if command -v kpackagetool6 >/dev/null 2>&1; then
 fi
 rm -rf "$TARGET_DIR"
 
-RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp}/kde-amdgpu-top"
+RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp}/kde-gpu-top"
 rm -rf "$RUNTIME_DIR"
-rm -rf "${XDG_CACHE_HOME:-$HOME/.cache}/kde-amdgpu-top"
+rm -rf "${XDG_CACHE_HOME:-$HOME/.cache}/kde-gpu-top"
 
 echo "已卸载 $PLUGIN_ID。"
 echo "如果面板上还留着空位，右键面板 → 编辑模式 → 移除即可。"

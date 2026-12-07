@@ -12,6 +12,8 @@ Window {
     id: win
 
     property var snapshot: null
+    readonly property var gpu: (snapshot && snapshot.ok && snapshot.gpus && snapshot.gpus.length > 0)
+                               ? snapshot.gpus[0] : null
 
     width: 360
     height: 44
@@ -40,12 +42,13 @@ Window {
             CompactRepresentation {
                 width: implicitWidth
                 height: implicitHeight
-                gfxLoad: win.snapshot ? win.snapshot.load.gfx : 0
-                vramPercent: win.snapshot && win.snapshot.vram.total > 0
-                             ? win.snapshot.vram.used / win.snapshot.vram.total * 100 : 0
-                vramText: win.snapshot && win.snapshot.vram.total > 0
-                          ? Math.round(win.snapshot.vram.used / win.snapshot.vram.total * 100) + "%" : "—"
-                ready: win.snapshot !== null && win.snapshot.ok === true
+                gfxLoad: win.gpu ? win.gpu.load.gfx : 0
+                vramPercent: win.gpu && win.gpu.vram.total > 0
+                             ? win.gpu.vram.used / win.gpu.vram.total * 100 : 0
+                vramText: win.gpu && win.gpu.vram.total > 0
+                          ? Math.round(win.gpu.vram.used / win.gpu.vram.total * 100) + "%" : "—"
+                ready: win.gpu !== null
+                sharedOnly: win.gpu !== null && win.gpu.vram.shared_only === true
                 showIcon: true
                 showLoad: true
                 showVram: true

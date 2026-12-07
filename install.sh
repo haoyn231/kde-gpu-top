@@ -2,18 +2,20 @@
 # SPDX-FileCopyrightText: 2026 haoyn231
 # SPDX-License-Identifier: MIT
 #
-# 把小程序装到当前用户的 Plasma 目录（不需要 root）。
+# 把多显卡监视器装到当前用户的 Plasma 目录（不需要 root，无外部 CLI 依赖）。
 #   ./install.sh            安装 / 升级
 #   ./install.sh --restart  安装后顺手重启 plasmashell
 #   ./install.sh --symlink  用软链接安装，改代码即时生效（方便开发）
 
 set -euo pipefail
 
-PLUGIN_ID="org.hao.amdgputop"
+PLUGIN_ID="org.hao.gputop"
+LEGACY_PLUGIN_ID="org.hao.amdgputop"
 SRC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PKG_DIR="$SRC_DIR/package"
 TARGET_ROOT="${XDG_DATA_HOME:-$HOME/.local/share}/plasma/plasmoids"
 TARGET_DIR="$TARGET_ROOT/$PLUGIN_ID"
+LEGACY_DIR="$TARGET_ROOT/$LEGACY_PLUGIN_ID"
 RESTART=0
 SYMLINK=0
 
@@ -41,11 +43,6 @@ if ! command -v plasmashell >/dev/null 2>&1; then
     echo "警告：没找到 plasmashell，确认这是 KDE Plasma 6 环境。" >&2
 fi
 
-if ! command -v amdgpu_top >/dev/null 2>&1; then
-    echo "警告：没找到 amdgpu_top，小组件会显示「未找到 amdgpu_top」。"
-    echo "      Arch: sudo pacman -S amdgpu_top"
-fi
-
 mkdir -p "$TARGET_ROOT"
 
 if [[ $SYMLINK -eq 1 ]]; then
@@ -54,7 +51,6 @@ if [[ $SYMLINK -eq 1 ]]; then
     echo "已用软链接安装：$TARGET_DIR -> $PKG_DIR"
 else
     if command -v kpackagetool6 >/dev/null 2>&1; then
-        # 已经装过就走 --upgrade，否则先 --install
         if kpackagetool6 --type Plasma/Applet --upgrade "$PKG_DIR" >/dev/null 2>&1; then
             echo "已通过 kpackagetool6 升级：$PLUGIN_ID"
         elif kpackagetool6 --type Plasma/Applet --install "$PKG_DIR" >/dev/null 2>&1; then
@@ -72,19 +68,28 @@ else
     fi
 fi
 
-chmod +x "$TARGET_DIR/contents/scripts/amdgpu-topd.py" 2>/dev/null || true
+chmod +x "$TARGET_DIR/contents/scripts/gpu-topd.py" 2>/dev/null || true
 
 # 清掉旧的采集进程，让新版本参数生效
-"$TARGET_DIR/contents/scripts/amdgpu-topd.py" --stop >/dev/null 2>&1 || true
+"$TARGET_DIR/contents/scripts/gpu-topd.py" --stop >/dev/null 2>&1 || true
+
+if [[ -d "$LEGACY_DIR" ]]; then
+    if [[ -x "$LEGACY_DIR/contents/scripts/amdgpu-topd.py" ]]; then
+        "$LEGACY_DIR/contents/scripts/amdgpu-topd.py" --stop >/dev/null 2>&1 || true
+    fi
+    echo
+    echo "提示：检测到旧版插件 $LEGACY_PLUGIN_ID，已停止其后台进程。"
+    echo "      你可以在面板编辑模式中移除旧的「AMD GPU 监视器」，并添加新的「GPU 监视器」。"
+fi
 
 cat <<EOF
 
-安装完成。接下来：
+安装完成（零外部工具依赖，原生支持 AMD / Intel 多卡）。接下来：
   1. 右键面板 → 进入编辑模式 → 添加小组件
-  2. 搜索「AMD GPU 监视器」，拖到面板上
+  2. 搜索「GPU 监视器」，拖到面板上
 
-采集进程会随小组件自动拉起，日志在 ~/.cache/kde-amdgpu-top/daemon.log
-排查状态：$TARGET_DIR/contents/scripts/amdgpu-topd.py --status
+采集进程会随小组件自动拉起，日志在 ~/.cache/kde-gpu-top/daemon.log
+排查状态：$TARGET_DIR/contents/scripts/gpu-topd.py --status
 EOF
 
 if [[ $RESTART -eq 1 ]]; then

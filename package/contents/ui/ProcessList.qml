@@ -24,7 +24,8 @@ Item {
     property bool paused: false
     property int expandedPid: -1
 
-    readonly property bool ready: snap !== null && snap.ok === true
+    readonly property bool ready: snap !== null && snap !== undefined && snap.vram !== undefined
+    readonly property bool sharedOnly: ready && snap.vram.shared_only === true
     readonly property real totalVram: ready && snap.vram.total > 0 ? snap.vram.total : 1
     readonly property int processCount: ready ? (snap.proc_count || 0) : 0
     readonly property color textColor: Kirigami.Theme.textColor
@@ -76,7 +77,7 @@ Item {
     function wantedRows() {
         // 注意：不能在这里读 ready 绑定，属性变化通知的当下绑定值还是旧的，
         // 所以直接从 snap 现算一遍。
-        const usable = snap !== null && snap !== undefined && snap.ok === true;
+        const usable = snap !== null && snap !== undefined && snap.vram !== undefined;
         if (!usable || !snap.procs || snap.procs.length === 0) {
             return [];
         }
@@ -223,7 +224,7 @@ Item {
             Item { Layout.fillWidth: true }
 
             SortChip {
-                text: qsTr("显存")
+                text: section.sharedOnly ? qsTr("内存") : qsTr("显存")
                 active: section.sortKey === "vram"
                 descending: section.sortDesc
                 onClicked: section.setSort("vram")
@@ -276,7 +277,7 @@ Item {
                 Text {
                     Layout.preferredWidth: section.vramWidth
                     horizontalAlignment: Text.AlignRight
-                    text: qsTr("显存")
+                    text: section.sharedOnly ? qsTr("内存") : qsTr("显存")
                     color: Qt.rgba(section.textColor.r, section.textColor.g, section.textColor.b, 0.36)
                     font.pixelSize: Math.round(Kirigami.Units.gridUnit * 0.54)
                 }

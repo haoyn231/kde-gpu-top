@@ -1,15 +1,11 @@
 // SPDX-FileCopyrightText: 2026 haoyn231
 // SPDX-License-Identifier: MIT
 //
-// AMD GPU 监视器 —— 主入口。
+// GPU 监视器（org.hao.gputop）—— 主入口。
 //
 // 数据通路：
-//   守护进程(amdgpu-topd.py) --常驻--> amdgpu_top -J
-//        └─ 每秒原子写入 snapshot.json
-//   QML --executable 数据引擎--> `cat snapshot.json` --> 解析 --> 面板 / 弹窗
-//
-// Plasma 的 executable 引擎会缓冲子进程输出直到进程结束，所以这里让它每秒
-// 跑一个 `cat`：进程极短命，输出即完整一帧，天然没有"读半截"的问题。
+//   守护进程(gpu-topd.py) --纯内核 sysfs/hwmon/fdinfo--> 原子写入 snapshot.json（多卡 Schema v2）
+//   QML --executable 数据引擎--> `cat snapshot.json` --> 面板（选中卡）/ 弹窗（多卡切换）
 
 import QtQuick
 import org.kde.plasma.core as PlasmaCore
@@ -20,21 +16,20 @@ PlasmoidItem {
     id: root
 
     Plasmoid.backgroundHints: PlasmaCore.Types.DefaultBackground
-    Plasmoid.title: i18n("AMD GPU 监视器")
+    Plasmoid.title: i18n("GPU 监视器")
 
     preferredRepresentation: compactRepresentation
 
     // ---------------------------------------------------------------- 后端通道
     readonly property string scriptPath: {
-        const url = String(Qt.resolvedUrl("../scripts/amdgpu-topd.py"));
+        const url = String(Qt.resolvedUrl("../scripts/gpu-topd.py"));
         return url.replace(/^file:\/\//, "");
     }
     readonly property int sampleInterval: Math.max(1, Number(plasmoid.configuration.sampleInterval) || 1)
     readonly property string ensureCommand: "python3 " + root.quote(root.scriptPath)
         + " --ensure"
         + " --interval " + root.sampleInterval
-        + " --gpu-index " + (Number(plasmoid.configuration.gpuIndex) || 0)
-        + (plasmoid.configuration.usePerfCounters ? " --pc" : "")
+        + " --guard"
     // 比采样快一点读，肉眼不易察觉到延迟；重复的快照会被时间戳过滤掉
     readonly property int pollInterval: Math.max(400, Math.round(root.sampleInterval * 500))
 
@@ -45,13 +40,39 @@ PlasmoidItem {
     property var snapshot: null
     property bool stalled: false
 
-    readonly property bool ready: snapshot !== null && snapshot.ok === true
-    readonly property real gfxLoad: ready ? snapshot.load.gfx : 0
-    readonly property real vramPercent: ready && snapshot.vram.total > 0
-                                       ? snapshot.vram.used / snapshot.vram.total * 100 : 0
+    readonly property var gpus: (snapshot !== null && snapshot.ok === true && snapshot.gpus)
+                                ? snapshot.gpus : []
+    readonly property string selectedGpuId: String(plasmoid.configuration.selectedGpuId || "")
+    readonly property var activeGpu: {
+        if (gpus.length === 0) {
+            return null;
+        }
+        if (selectedGpuId !== "") {
+            for (let i = 0; i < gpus.length; ++i) {
+                if (gpus[i].id === selectedGpuId) {
+                    return gpus[i];
+                }
+            }
+        }
+        return gpus[0];
+    }
+
+    readonly property bool ready: activeGpu !== null
+    readonly property bool isSuspended: ready && activeGpu.power_state === "suspended"
+    readonly property bool sharedOnly: ready && activeGpu.vram && activeGpu.vram.shared_only === true
+    readonly property real gfxLoad: ready ? activeGpu.load.gfx : 0
+    readonly property real vramPercent: ready && activeGpu.vram.total > 0
+                                       ? activeGpu.vram.used / activeGpu.vram.total * 100 : 0
     readonly property string vramShort: ready
-                                       ? (snapshot.vram.used / 1024).toFixed(1) + " G"
+                                       ? (activeGpu.vram.used / 1024).toFixed(1) + " G"
                                        : "—"
+
+    function selectGpu(gpuId) {
+        if (!gpuId) {
+            return;
+        }
+        plasmoid.configuration.selectedGpuId = String(gpuId);
+    }
 
     function quote(value) {
         return "'" + String(value).replace(/'/g, "'\\''") + "'";
@@ -71,7 +92,7 @@ PlasmoidItem {
             return;
         }
         if (root.snapshot !== null && parsed.ts === root.snapshot.ts) {
-            return;                       // 同一帧，别白白刷新一遍界面
+            return;
         }
         root.snapshot = parsed;
         root.stalled = false;
@@ -91,7 +112,7 @@ PlasmoidItem {
         connectedSources: [root.ensureCommand]
         onNewData: (source, data) => {
             if (data["exit code"] !== 0) {
-                console.warn("amdgpu-topd ensure 失败：", data.stderr);
+                console.warn("gpu-topd ensure 失败：", data.stderr);
                 return;
             }
             const lines = String(data.stdout).trim().split("\n");
@@ -123,14 +144,13 @@ PlasmoidItem {
         onTriggered: launcher.connectedSources = [root.ensureCommand]
     }
 
-    // 卡住时的兜底：重新 ensure 一次（守护进程可能已经死掉）
     Timer {
         interval: 2000
         repeat: true
         running: true
         onTriggered: {
             if (root.snapshotPath === "") {
-                return;                   // launcher 自己会重试
+                return;
             }
             const age = root.snapshot !== null ? Date.now() / 1000 - root.snapshot.ts : 999;
             root.stalled = age > Math.max(6, root.sampleInterval * 3);
@@ -140,7 +160,6 @@ PlasmoidItem {
         }
     }
 
-    // 首次启动如果 4 秒还没拿到路径，主动催一次
     Timer {
         interval: 4000
         repeat: false
@@ -152,7 +171,6 @@ PlasmoidItem {
         }
     }
 
-    // 一直没有数据就不要再显示"正在启动"了，给一句能照着做的提示
     Timer {
         interval: 12000
         repeat: false
@@ -160,8 +178,10 @@ PlasmoidItem {
         onTriggered: {
             if (root.snapshot === null) {
                 root.snapshot = {
+                    schema: 2,
                     ok: false,
                     ts: Date.now() / 1000,
+                    gpus: [],
                     error: qsTr("采集进程没有响应"),
                     hint: qsTr("用以下命令排障：python3 ") + root.scriptPath + " --status"
                 };
@@ -170,32 +190,51 @@ PlasmoidItem {
     }
 
     // ---------------------------------------------------------------- 提示气泡
-    toolTipMainText: root.ready ? root.snapshot.name : i18n("AMD GPU 监视器")
+    toolTipMainText: root.ready ? root.activeGpu.name : i18n("GPU 监视器")
     toolTipSubText: {
         if (!root.ready) {
             return root.snapshot !== null && root.snapshot.error
-                   ? root.snapshot.error : i18n("正在读取 amdgpu_top 数据…");
+                   ? root.snapshot.error : i18n("正在读取 GPU 数据…");
         }
-        const gpu = i18n("负载 %1%", Math.round(root.snapshot.load.gfx));
-        const mem = i18n("显存 %1 / %2 GiB",
-                         (root.snapshot.vram.used / 1024).toFixed(1),
-                         (root.snapshot.vram.total / 1024).toFixed(1));
-        const lines = [gpu + "   ·   " + mem];
-        const extra = [];
-        if (root.snapshot.temp.edge !== null && root.snapshot.temp.edge !== undefined) {
-            extra.push(Math.round(root.snapshot.temp.edge) + " °C");
+        const g = root.activeGpu;
+        const lines = [];
+        if (g.power_state === "suspended") {
+            lines.push(i18n("省电休眠中（零唤醒保护）"));
+        } else {
+            const gpu = i18n("负载 %1%", Math.round(g.load.gfx));
+            const memLabel = g.vram.shared_only ? i18n("共享内存") : i18n("显存");
+            const mem = g.vram.total > 0
+                        ? memLabel + " " + (g.vram.used / 1024).toFixed(1) + " / " + (g.vram.total / 1024).toFixed(1) + " GiB"
+                        : memLabel + " " + (g.vram.used / 1024).toFixed(1) + " GiB";
+            lines.push(gpu + "   ·   " + mem);
+
+            const extra = [];
+            if (g.temp.edge !== null && g.temp.edge !== undefined) {
+                extra.push(Math.round(g.temp.edge) + " °C");
+            }
+            if (g.power.avg !== null && g.power.avg !== undefined) {
+                extra.push(Number(g.power.avg).toFixed(g.power.avg < 10 ? 1 : 0) + " W");
+            }
+            if (g.clk.sclk !== null && g.clk.sclk !== undefined) {
+                extra.push(Math.round(g.clk.sclk) + " MHz");
+            }
+            if (extra.length > 0) {
+                lines.push(extra.join("   ·   "));
+            }
         }
-        if (root.snapshot.power.avg !== null && root.snapshot.power.avg !== undefined) {
-            extra.push(Math.round(root.snapshot.power.avg) + " W");
-        }
-        if (root.snapshot.clk.sclk !== null && root.snapshot.clk.sclk !== undefined) {
-            extra.push(Math.round(root.snapshot.clk.sclk) + " MHz");
-        }
-        if (extra.length > 0) {
-            lines.push(extra.join("   ·   "));
-        }
-        if (root.snapshot.tool) {
-            lines.push("amdgpu_top " + root.snapshot.tool);
+
+        // 多卡时顺带展示其余显卡摘要
+        if (root.gpus.length > 1) {
+            for (let i = 0; i < root.gpus.length; ++i) {
+                const other = root.gpus[i];
+                if (other.id === g.id) {
+                    continue;
+                }
+                const status = other.power_state === "suspended"
+                               ? i18n("休眠")
+                               : Math.round(other.load.gfx) + "% · " + (other.vram.used / 1024).toFixed(1) + " G";
+                lines.push(other.short_name + "：" + status);
+            }
         }
         return lines.join("\n");
     }
@@ -204,10 +243,20 @@ PlasmoidItem {
     compactRepresentation: CompactRepresentation {
         gfxLoad: root.gfxLoad
         vramPercent: root.vramPercent
-        vramText: plasmoid.configuration.vramUnit === "absolute"
-                  ? root.vramShort
-                  : (root.ready ? Math.round(root.vramPercent) + "%" : "—")
+        vramText: {
+            if (!root.ready) {
+                return "—";
+            }
+            if (root.isSuspended) {
+                return qsTr("休眠");
+            }
+            return plasmoid.configuration.vramUnit === "absolute"
+                   ? root.vramShort
+                   : Math.round(root.vramPercent) + "%";
+        }
         ready: root.ready
+        suspended: root.isSuspended
+        sharedOnly: root.sharedOnly
         showIcon: plasmoid.configuration.showIcon
         showLoad: plasmoid.configuration.showLoad
         showVram: plasmoid.configuration.showVram
@@ -215,7 +264,7 @@ PlasmoidItem {
         vertical: plasmoid.formFactor === PlasmaCore.Types.Vertical
 
         onActivated: (sortKey) => {
-            if (root.expanded) {          // 已经开着就收起来
+            if (root.expanded) {
                 root.expanded = false;
                 return;
             }
@@ -226,8 +275,11 @@ PlasmoidItem {
 
     fullRepresentation: FullRepresentation {
         snap: root.snapshot
+        gpus: root.gpus
+        activeGpu: root.activeGpu
         maxProcs: plasmoid.configuration.maxProcesses
         preferredSort: root.requestedSort !== "" ? root.requestedSort : plasmoid.configuration.sortKey
         active: root.expanded
+        onSelectGpu: (gpuId) => root.selectGpu(gpuId)
     }
 }
