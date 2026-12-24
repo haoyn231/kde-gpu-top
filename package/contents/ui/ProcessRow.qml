@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: 2026 haoyn231
 // SPDX-License-Identifier: MIT
 //
-// 进程列表的一行：名称 / PID / GPU 占用 / 显存占用，
-// 点击展开完整命令行与 PPID、GTT 等附加信息。
+// One process row: name / PID / GPU use / memory use (VRAM and GTT, or a single
+// column). Click to expand the full command line, PPID, total memory and more.
 
 import QtQuick
 import QtQuick.Layouts
@@ -19,16 +19,19 @@ Item {
     property real gtt: 0
     property real gfx: 0
     property real media: 0
-    property real share: 0            // 占整卡显存的百分比 0..100
+    property bool sharedOnly: false   // `vram` then already holds the GTT amount
+    property bool splitMemory: false  // show a separate GTT column
     property bool expanded: false
     property color textColor: Kirigami.Theme.textColor
     property color accentColor: Kirigami.Theme.highlightColor
 
     signal toggled()
 
-    readonly property real pidWidth: Math.round(Kirigami.Units.gridUnit * 2.9)
-    readonly property real gfxWidth: Math.round(Kirigami.Units.gridUnit * 2.4)
-    readonly property real vramWidth: Math.round(Kirigami.Units.gridUnit * 4.2)
+    property real pidWidth: 0         // column widths come from the list
+    property real gfxWidth: 0
+    property real vramWidth: 0
+    property real gttWidth: 0
+    readonly property real totalMemory: vram + (sharedOnly ? 0 : gtt)
     readonly property real dimAlpha: 0.55
 
     implicitHeight: body.implicitHeight + Kirigami.Units.smallSpacing * 1.2
@@ -97,6 +100,16 @@ Item {
                                     : Qt.rgba(row.textColor.r, row.textColor.g, row.textColor.b, 0.4)
                 font.pixelSize: Math.round(Kirigami.Units.gridUnit * 0.6)
             }
+
+            Text {
+                Layout.preferredWidth: row.gttWidth
+                visible: row.splitMemory
+                horizontalAlignment: Text.AlignRight
+                text: row.formatMemory(row.gtt)
+                color: row.gtt > 0 ? row.textColor
+                                   : Qt.rgba(row.textColor.r, row.textColor.g, row.textColor.b, 0.4)
+                font.pixelSize: Math.round(Kirigami.Units.gridUnit * 0.6)
+            }
         }
 
         ColumnLayout {
@@ -106,7 +119,7 @@ Item {
 
             Text {
                 Layout.fillWidth: true
-                text: row.cmd.length > 0 ? row.cmd : qsTr("命令行不可读（进程可能已退出）")
+                text: row.cmd.length > 0 ? row.cmd : qsTr("Command line unreadable (the process may have exited)")
                 color: Qt.rgba(row.textColor.r, row.textColor.g, row.textColor.b, 0.72)
                 font.pixelSize: Math.round(Kirigami.Units.gridUnit * 0.56)
                 font.family: "monospace"
@@ -118,9 +131,8 @@ Item {
             Text {
                 Layout.fillWidth: true
                 text: "PPID " + row.ppid
-                      + "   ·   GTT " + row.formatMemory(row.gtt)
-                      + "   ·   " + qsTr("媒体引擎 ") + Math.round(row.media) + "%"
-                      + "   ·   " + row.share.toFixed(1) + "% " + qsTr("显存")
+                      + "   \u00b7   " + qsTr("Total GPU memory %1").arg(row.formatMemory(row.totalMemory))
+                      + "   \u00b7   " + qsTr("Media engine %1%").arg(Math.round(row.media))
                 color: Qt.rgba(row.textColor.r, row.textColor.g, row.textColor.b, 0.45)
                 font.pixelSize: Math.round(Kirigami.Units.gridUnit * 0.54)
                 wrapMode: Text.WrapAnywhere

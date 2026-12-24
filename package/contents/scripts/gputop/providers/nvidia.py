@@ -1,12 +1,12 @@
 # SPDX-FileCopyrightText: 2026 haoyn231
 # SPDX-License-Identifier: MIT
-"""NVIDIA GPU 零负担采集器（二期预留：通过 ctypes 直接调用 libnvidia-ml.so.1）。
+"""NVIDIA collector (reserved for a later phase: call libnvidia-ml.so.1 through ctypes).
 
-设计约定（二期实现）：
-1. 进程内通过 ctypes 加载驱动自带的 libnvidia-ml.so.1（NVML），绝不 fork nvidia-smi。
-2. 每次采集前同样检查 device/power/runtime_status，处于 suspended 时绝不调用 NVML API，
-   防止唤醒笔记本 Optimus / Prime 休眠独显。
-3. 本期仅保留架构骨架，未启用时不干扰 AMD 与 Intel 的正常采集。
+Design rules for that phase:
+1. Load the driver's libnvidia-ml.so.1 (NVML) in-process with ctypes; never fork nvidia-smi.
+2. Check device/power/runtime_status before each sample and never call NVML while suspended,
+   so sleeping Optimus / Prime laptop GPUs are not woken.
+3. Only the skeleton exists for now; disabled, it does not affect AMD or Intel collection.
 """
 
 from __future__ import annotations
@@ -19,7 +19,7 @@ from .base import GpuProvider, empty_gpu_snapshot
 
 
 class NvidiaProvider(GpuProvider):
-    """二期预留的 NVIDIA NVML Provider 骨架。"""
+    """Skeleton of the future NVIDIA NVML provider."""
 
     SUPPORTED = False
 

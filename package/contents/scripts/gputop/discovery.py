@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: 2026 haoyn231
 # SPDX-License-Identifier: MIT
-"""自动发现系统中的 AMD / Intel / NVIDIA DRM GPU，并解析型号名称。"""
+"""Discover AMD / Intel / NVIDIA DRM GPUs and resolve their model names."""
 
 from __future__ import annotations
 
@@ -34,7 +34,7 @@ _CARD_RE = re.compile(r"^card(\d+)$")
 
 @dataclass
 class GpuDevice:
-    id: str                 # 稳定标识：PCI 地址（如 0000:04:00.0）
+    id: str                 # stable identifier: PCI address (e.g. 0000:04:00.0)
     vendor: str             # amd / intel / nvidia
     driver: str             # amdgpu / i915 / xe / nvidia
     pci: str                # 0000:04:00.0
@@ -46,8 +46,8 @@ class GpuDevice:
     device_hex: str         # 7550
     subsys_vendor_hex: str  # 1efe
     subsys_device_hex: str  # 0051
-    name: str               # 完整可读名称
-    short_name: str         # 顶部切换条简短名称
+    name: str               # full readable name
+    short_name: str         # short name for the GPU switcher
     gpu_type: str           # dGPU / iGPU
 
 
@@ -70,7 +70,7 @@ def lookup_pci_name(
     subsys_device_hex: str = "",
     pci_ids_paths: Tuple[str, ...] = DEFAULT_PCI_IDS_PATHS,
 ) -> Tuple[str, str]:
-    """从系统 pci.ids 查找 (vendor_name, device_name)，无需调用 lspci。"""
+    """Look up (vendor_name, device_name) in the system pci.ids, without calling lspci."""
     v_target = vendor_hex.lower().lstrip("0x").zfill(4)
     d_target = device_hex.lower().lstrip("0x").zfill(4)
     sv_target = subsys_vendor_hex.lower().lstrip("0x").zfill(4) if subsys_vendor_hex else ""
@@ -123,16 +123,16 @@ def lookup_pci_name(
 
 
 def make_short_name(vendor: str, full_name: str) -> str:
-    """生成适合弹窗顶部切换条的简短显卡名（控制在 ~16 字符以内）。"""
-    # pci.ids 常见格式："Navi 48 [Radeon RX 9070/9070 XT/9070 GRE]" -> 提取方括号内型号
+    """Build a short card name for the popup switcher (about 16 characters)."""
+    # Common pci.ids form "Navi 48 [Radeon RX 9070/9070 XT/9070 GRE]": take the bracketed model
     bracket = re.search(r"\[([^\]]+)\]", full_name)
     text = bracket.group(1).strip() if bracket else full_name.strip()
 
-    # 若含斜杠列举多个兄弟型号（如 "Radeon RX 9070/9070 XT/9070 GRE"），只保留第一个
+    # For slash-separated sibling models ("Radeon RX 9070/9070 XT/9070 GRE") keep the first
     if "/" in text:
         text = text.split("/", 1)[0].strip()
 
-    # 去掉常见冗余前缀
+    # Drop common redundant prefixes
     for prefix in (
         "Advanced Micro Devices, Inc. ",
         "Intel Corporation ",
@@ -153,7 +153,7 @@ def make_short_name(vendor: str, full_name: str) -> str:
 
 
 def format_display_name(vendor: str, pci_device_name: str, product_name: Optional[str] = None) -> str:
-    """整理成弹窗头部展示的完整名称。"""
+    """Build the full name shown in the popup header."""
     if product_name:
         return product_name
     if pci_device_name:
@@ -170,11 +170,32 @@ def format_display_name(vendor: str, pci_device_name: str, product_name: Optiona
     return f"{VENDOR_LABELS.get(vendor, vendor.upper())} GPU"
 
 
+def is_amd_apu(device_dir: str) -> bool:
+    """True when amdgpu exposes a "vddnb" (northbridge) voltage input, which only APUs have.
+
+    Reading a hwmon label does not wake a runtime-suspended device.
+    """
+    hwmon_root = os.path.join(device_dir, "hwmon")
+    try:
+        hwmons = os.listdir(hwmon_root)
+    except OSError:
+        return False
+    for hwmon in hwmons:
+        directory = os.path.join(hwmon_root, hwmon)
+        for idx in range(0, 4):
+            if (read_text(os.path.join(directory, f"in{idx}_label")) or "").lower() == "vddnb":
+                return True
+    return False
+
+
 def detect_gpu_type(vendor: str, pci: str, device_dir: str) -> str:
-    """区分独立显卡（dGPU）与集成核显（iGPU）。"""
+    """Tell discrete (dGPU) from integrated (iGPU) graphics."""
     if vendor == "amd":
+        # An APU may sit on a high bus with a multi-GiB VRAM carve-out, so check this first
+        if is_amd_apu(device_dir):
+            return "iGPU"
         vram_total = read_int(os.path.join(device_dir, "mem_info_vram_total"))
-        # 独立 AMD 显卡通常拥有 >= 2 GiB 专用显存且不在 0000:00:0x 集成总线位置
+        # Discrete AMD cards usually have >= 2 GiB of VRAM and are not on the 0000:00:0x bus
         if vram_total is not None and vram_total >= 2 * 1024 * 1024 * 1024:
             if not pci.startswith("0000:00:"):
                 return "dGPU"
@@ -183,7 +204,7 @@ def detect_gpu_type(vendor: str, pci: str, device_dir: str) -> str:
         return "dGPU"
 
     if vendor == "intel":
-        # Intel 核显固定位于根总线 0000:00:02.0；Arc 独显挂在独立 PCIe 总线上且有本地显存
+        # Intel iGPUs sit on the root bus (0000:00:02.0); Arc cards have their own PCIe bus and local memory
         if pci.startswith("0000:00:"):
             return "iGPU"
         return "dGPU"
@@ -198,7 +219,7 @@ def discover_gpus(
     drm_root: str = "/sys/class/drm",
     pci_ids_paths: Tuple[str, ...] = DEFAULT_PCI_IDS_PATHS,
 ) -> List[GpuDevice]:
-    """扫描 /sys/class/drm，返回按 dGPU 优先、PCI 地址升序排列的 GPU 列表。"""
+    """Scan /sys/class/drm and return the GPUs, dGPUs first, then by PCI address."""
     try:
         entries = os.listdir(drm_root)
     except OSError:
@@ -241,7 +262,7 @@ def discover_gpus(
         _, pci_dev_name = lookup_pci_name(
             vendor_hex, device_hex, subsys_v_hex, subsys_d_hex, pci_ids_paths=pci_ids_paths
         )
-        # 注意：AMD 某些内核会在 device/product_name 暴露型号，但也可能为空
+        # Some AMD kernels expose the model in device/product_name, but it may be empty
         product_name = read_text(os.path.join(device_dir, "product_name"))
         display_name = format_display_name(vendor, pci_dev_name, product_name)
         short_name = make_short_name(vendor, pci_dev_name or display_name)
@@ -266,6 +287,6 @@ def discover_gpus(
         )
 
     devices = list(found.values())
-    # dGPU 优先，同类型按 PCI 地址升序，保证默认选中稳定
+    # dGPUs first, then by PCI address, so the default selection is stable
     devices.sort(key=lambda dev: (0 if dev.gpu_type == "dGPU" else 1, dev.pci))
     return devices

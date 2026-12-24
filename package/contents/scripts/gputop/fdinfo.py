@@ -1,10 +1,10 @@
 # SPDX-FileCopyrightText: 2026 haoyn231
 # SPDX-License-Identifier: MIT
-"""零负担 DRM fdinfo 追踪器：通过 readlink 过滤 + 已知 fd 缓存，实现 ~1.4 ms/帧的单进程采集。
+"""Lightweight DRM fdinfo tracker: readlink filtering plus a known-fd cache (~1.4 ms per frame).
 
-支持标准 Linux DRM fdinfo 规范（amdgpu / i915 / xe）：
-- 严格按 (pid, drm-pdev, drm-client-id) 去重，避免同一进程多个 fd 重复累加显存与引擎时间。
-- 根据两帧之间的单调时间差计算每个进程和整卡的 GFX / Media / Encode / Decode 利用率。
+Supports the standard Linux DRM fdinfo format (amdgpu / i915 / xe):
+- Deduplicates on (pid, drm-pdev, drm-client-id) so several fds of one process are not counted twice.
+- Derives per-process and per-card GFX / Media / Encode / Decode load from monotonic time deltas.
 """
 
 from __future__ import annotations
@@ -16,7 +16,7 @@ from typing import Dict, List, Optional, Set, Tuple
 
 from .sysfs_utils import parse_mem_mib, proc_meta
 
-RESCAN_INTERVAL = 3.0  # 每 3 秒扫一次 /proc/*/fd 发现新打开 DRI 的进程
+RESCAN_INTERVAL = 3.0  # rescan /proc/*/fd this often to find processes that opened a DRI node
 
 
 @dataclass
@@ -43,7 +43,7 @@ class DeviceFdinfoSummary:
 
 
 def parse_fdinfo_text(pid: int, text: str) -> Optional[ClientRaw]:
-    """解析单个 /proc/<pid>/fdinfo/<fd> 文本，非 DRM 客户端返回 None。"""
+    """Parse one /proc/<pid>/fdinfo/<fd> text; return None if it is not a DRM client."""
     if "drm-driver:" not in text:
         return None
 
@@ -70,7 +70,7 @@ def parse_fdinfo_text(pid: int, text: str) -> Optional[ClientRaw]:
             client_id = val
         elif key == "drm-pdev":
             pdev = val
-        # 优先使用 resident（实际驻留物理内存），其次兼容旧版 drm-memory-*
+        # Prefer resident (actually backed memory), fall back to the legacy drm-memory-* keys
         elif key in ("drm-resident-vram", "drm-resident-vram0", "drm-resident-local0"):
             vram_mib += parse_mem_mib(val)
             has_resident_vram = True
@@ -112,7 +112,7 @@ def parse_fdinfo_text(pid: int, text: str) -> Optional[ClientRaw]:
 
 
 def _classify_engine(name: str) -> str:
-    """把各驱动的引擎名归类到 gfx / media / enc / dec。"""
+    """Map driver engine names to gfx / media / enc / dec."""
     low = name.lower()
     if low in ("gfx", "render", "compute", "rcs", "ccs"):
         return "gfx"
@@ -126,7 +126,7 @@ def _classify_engine(name: str) -> str:
 
 
 class FdinfoTracker:
-    """带 DRI fd 缓存与进程元信息缓存的零负担 fdinfo 追踪器。"""
+    """fdinfo tracker that caches DRI fds and process metadata."""
 
     def __init__(self, proc_root: str = "/proc", rescan_interval: float = RESCAN_INTERVAL):
         self.proc_root = proc_root
@@ -137,7 +137,7 @@ class FdinfoTracker:
         self._meta_cache: Dict[int, Tuple[str, int, str]] = {}
 
     def _rescan_dri_fds(self) -> Set[Tuple[int, str]]:
-        """只通过 readlink 找指向 /dev/dri/* 的 fd，避免打开成千上万无关 fdinfo。"""
+        """Find fds pointing at /dev/dri/* by readlink only, to avoid opening unrelated fdinfo files."""
         discovered: Set[Tuple[int, str]] = set()
         try:
             entries = os.listdir(self.proc_root)
@@ -176,19 +176,19 @@ class FdinfoTracker:
         force_rescan: bool = False,
         target_pdevs: Optional[Set[str]] = None,
     ) -> Dict[str, DeviceFdinfoSummary]:
-        """采集所有（或指定）PCI 设备的进程与引擎占用。
+        """Sample processes and engine usage for all (or the given) PCI devices.
 
-        返回 { pci_address: DeviceFdinfoSummary }。
+        Returns { pci_address: DeviceFdinfoSummary }.
         """
         ts = time.monotonic() if now is None else now
         if force_rescan or not self._known_fds or (ts - self._last_rescan) >= self.rescan_interval:
             self._known_fds = self._rescan_dri_fds()
             self._last_rescan = ts
-            # 清理已退出进程的元信息缓存
+            # Drop cached metadata of exited processes
             alive_pids = {pid for pid, _ in self._known_fds}
             self._meta_cache = {p: m for p, m in self._meta_cache.items() if p in alive_pids}
 
-        # 按 (pid, pdev, client_id) 去重
+        # Deduplicate on (pid, pdev, client_id)
         dedup: Dict[Tuple[int, str, str], ClientRaw] = {}
         dead_fds: List[Tuple[int, str]] = []
 
@@ -203,7 +203,7 @@ class FdinfoTracker:
 
             parsed = parse_fdinfo_text(pid, text)
             if parsed is None:
-                # 该 fd 可能已被复用到非 DRI 文件
+                # The fd may have been reused for a non-DRI file
                 dead_fds.append((pid, fd))
                 continue
             if target_pdevs is not None and parsed.pdev not in target_pdevs:
@@ -216,7 +216,7 @@ class FdinfoTracker:
         for dead in dead_fds:
             self._known_fds.discard(dead)
 
-        # 按 (pdev, pid) 聚合同一进程的不同 client_id
+        # Merge the client_ids of one process per (pdev, pid)
         per_dev_pid: Dict[str, Dict[int, dict]] = {}
         dev_has_local_vram: Dict[str, bool] = {}
         dev_has_engines: Dict[str, bool] = {}
@@ -310,9 +310,9 @@ class FdinfoTracker:
                 total_gfx += gfx
                 total_media += media
 
-                # 对核显（无独立 VRAM），前端进程的"显存"列展示的是共享内存（gtt）
+                # Without dedicated VRAM (iGPU) the process memory column shows shared memory (gtt)
                 display_mem = vram if has_local else gtt
-                # 过滤仅继承了 /dev/dri fd 但没有任何内存或算力占用的噪音进程
+                # Skip processes that only inherited a /dev/dri fd and use no memory or engine time
                 if display_mem <= 0.0 and gtt <= 0.0 and gfx <= 0.0 and media <= 0.0:
                     continue
                 procs.append(

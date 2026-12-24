@@ -1,6 +1,9 @@
 # SPDX-FileCopyrightText: 2026 haoyn231
 # SPDX-License-Identifier: MIT
-"""AMD GPU 零负担原生采集器：纯 sysfs + hwmon + DRM fdinfo，无需 amdgpu_top，不唤醒休眠显卡。"""
+"""AMD GPU collector: sysfs, hwmon and DRM fdinfo, plus radeontop for per-block usage.
+
+Runtime-suspended GPUs are never woken.
+"""
 
 from __future__ import annotations
 
@@ -10,6 +13,7 @@ from typing import Optional, Tuple
 
 from ..discovery import GpuDevice
 from ..fdinfo import DeviceFdinfoSummary
+from ..radeontop import RadeontopReader, status_block
 from ..sysfs_utils import (
     find_hwmon_dir,
     parse_pcie_link,
@@ -25,7 +29,7 @@ _DPM_MHZ_RE = re.compile(r"(\d+)\s*[Mm][Hh][Zz]")
 
 
 def _parse_pp_dpm(path: str) -> Tuple[Optional[float], Optional[float]]:
-    """解析 pp_dpm_sclk / pp_dpm_mclk / pp_dpm_fclk，返回 (当前频率 MHz, 最高频率 MHz)。"""
+    """Parse pp_dpm_sclk / pp_dpm_mclk / pp_dpm_fclk into (current MHz, maximum MHz)."""
     raw = read_text(path)
     if not raw:
         return None, None
@@ -44,10 +48,11 @@ def _parse_pp_dpm(path: str) -> Tuple[Optional[float], Optional[float]]:
 
 
 class AmdProvider(GpuProvider):
-    """纯内核接口 AMD GPU 采集器。"""
+    """AMD collector; without a radeontop reader it only uses kernel interfaces."""
 
-    def __init__(self, device: GpuDevice):
+    def __init__(self, device: GpuDevice, radeontop: Optional[RadeontopReader] = None):
         super().__init__(device)
+        self.radeontop = radeontop
         self._hwmon_dir: Optional[str] = None
 
     def _resolve_hwmon(self) -> Optional[str]:
@@ -55,6 +60,10 @@ class AmdProvider(GpuProvider):
             return self._hwmon_dir
         self._hwmon_dir = find_hwmon_dir(self.device.device_dir)
         return self._hwmon_dir
+
+    def close(self) -> None:
+        if self.radeontop is not None:
+            self.radeontop.close()
 
     def collect(
         self,
@@ -67,11 +76,24 @@ class AmdProvider(GpuProvider):
         pstate = runtime_status(dev_dir) or "active"
         snap = empty_gpu_snapshot(self.device, backend="sysfs+hwmon+fdinfo", power_state=pstate)
 
-        # D3 / Runtime Suspend 零唤醒保护：绝不触碰 hwmon / dpm / gpu_busy_percent
+        # D3 / runtime suspend zero-wake protection: never touch hwmon / dpm / gpu_busy_percent,
+        # and stop radeontop, which would keep the GPU awake
         if pstate == "suspended":
+            if self.radeontop is not None:
+                self.radeontop.stop()
+            snap["radeontop"] = status_block(None, "GPU is runtime-suspended")
             return snap
 
-        # 1) 负载
+        sample = None
+        error = "radeontop is disabled"
+        if self.radeontop is not None:
+            self.radeontop.poll()
+            sample = self.radeontop.fresh_sample()
+            if sample is None:
+                error = self.radeontop.error() or "radeontop is starting"
+        snap["radeontop"] = status_block(sample, error)
+
+        # 1) Load
         gfx_busy = read_int(os.path.join(dev_dir, "gpu_busy_percent"))
         mem_busy = read_int(os.path.join(dev_dir, "mem_busy_percent"))
         snap["load"]["gfx"] = round(float(gfx_busy), 1) if gfx_busy is not None else (
@@ -80,7 +102,7 @@ class AmdProvider(GpuProvider):
         snap["load"]["mem"] = round(float(mem_busy), 1) if mem_busy is not None else 0.0
         snap["load"]["media"] = fdinfo.total_media_pct if fdinfo else 0.0
 
-        # 2) 显存 / GTT（字节 -> MiB）
+        # 2) VRAM / GTT (bytes -> MiB)
         vram_total_b = read_int(os.path.join(dev_dir, "mem_info_vram_total"))
         vram_used_b = read_int(os.path.join(dev_dir, "mem_info_vram_used"))
         gtt_total_b = read_int(os.path.join(dev_dir, "mem_info_gtt_total"))
@@ -97,10 +119,11 @@ class AmdProvider(GpuProvider):
         snap["vram"]["gtt_used"] = round(gtt_used, 1)
         snap["vram"]["shared_only"] = vram_total <= 0.0 and gtt_total > 0.0
 
-        # 3) PCIe 链路
-        snap["pcie"] = parse_pcie_link(dev_dir)
+        # 3) PCIe link (meaningless for an iGPU)
+        if self.device.gpu_type != "iGPU":
+            snap["pcie"] = parse_pcie_link(dev_dir)
 
-        # 4) hwmon 传感器
+        # 4) hwmon sensors
         hw = read_hwmon_sensors(self._resolve_hwmon())
         temps = hw["temp"]
         snap["temp"]["edge"] = round_or_none(temps.get("edge", temps.get("temp1")))
@@ -122,7 +145,7 @@ class AmdProvider(GpuProvider):
             volt = next(iter(hw["volt"].values()))
         snap["volt"] = round_or_none(volt, 0)
 
-        # 5) 频率：优先 hwmon，再用 pp_dpm 补充当前/最大频率和 FCLK
+        # 5) Clocks: hwmon first, pp_dpm for missing current values, the maximum and FCLK
         sclk_dpm, sclk_max = _parse_pp_dpm(os.path.join(dev_dir, "pp_dpm_sclk"))
         mclk_dpm, _ = _parse_pp_dpm(os.path.join(dev_dir, "pp_dpm_mclk"))
         fclk_dpm, _ = _parse_pp_dpm(os.path.join(dev_dir, "pp_dpm_fclk"))
@@ -139,7 +162,15 @@ class AmdProvider(GpuProvider):
         snap["clk"]["fclk"] = round_or_none(fclk_dpm, 0)
         snap["clk"]["max"] = round_or_none(sclk_max, 0)
 
-        # 6) 进程列表
+        # radeontop averages over the interval, better than the instantaneous sysfs values
+        if sample is not None:
+            if sample["blocks"]["gpu"] is not None:
+                snap["load"]["gfx"] = round(sample["blocks"]["gpu"], 1)
+            for clock in ("sclk", "mclk"):
+                if sample[f"{clock}_mhz"] is not None:
+                    snap["clk"][clock] = round(sample[f"{clock}_mhz"], 0)
+
+        # 6) Process list
         if fdinfo is not None:
             snap["totals"]["vram"] = fdinfo.total_vram_mib
             snap["totals"]["gtt"] = fdinfo.total_gtt_mib

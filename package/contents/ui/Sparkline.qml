@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: 2026 haoyn231
 // SPDX-License-Identifier: MIT
 //
-// 迷你趋势图：把守护进程留下的 60 帧历史画成一条折线（带同色渐变填充）。
-// 数据点不够两个时什么都不画，避免出现莫名其妙的竖线。
+// Mini trend chart: draws the 60-sample history kept by the daemon as a line
+// with a tinted fill. Draws nothing with fewer than two points.
 
 import QtQuick
 import org.kde.kirigami as Kirigami
@@ -45,7 +45,7 @@ Canvas {
             });
         }
 
-        // 填充区域
+        // Filled area
         ctx.beginPath();
         ctx.moveTo(points[0].x, height);
         for (let i = 0; i < points.length; ++i) {
@@ -56,7 +56,7 @@ Canvas {
         ctx.fillStyle = Qt.rgba(lineColor.r, lineColor.g, lineColor.b, 0.16);
         ctx.fill();
 
-        // 折线
+        // Line
         ctx.beginPath();
         ctx.moveTo(points[0].x, points[0].y);
         for (let i = 1; i < points.length; ++i) {
