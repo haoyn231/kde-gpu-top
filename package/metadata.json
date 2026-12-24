@@ -7,14 +7,12 @@
             }
         ],
         "Category": "System Information",
-        "Description": "在面板上零负担查看 AMD / Intel / NVIDIA 多显卡负载与显存占用，点开后切换查看各显卡传感器与进程占用",
-        "Description[en_GB]": "Zero-overhead multi-GPU (AMD / Intel / NVIDIA) load and VRAM monitor in the panel, with switcher, sensors and per-process usage in the popup",
+        "Description": "Monitor GPU load, per-block usage (radeontop), memory and clocks in the panel, with sensors and per-process usage in the popup",
         "Icon": "utilities-system-monitor",
-        "Id": "org.hao.gputop",
+        "Id": "org.hao.gputop.radeontop",
         "License": "MIT",
-        "Name": "GPU 监视器",
-        "Name[en_GB]": "GPU Monitor",
-        "Version": "0.2.0",
+        "Name": "Radeontop GPU Monitor",
+        "Version": "0.3.0",
         "Website": "https://github.com/haoyn231/kde-gpu-top"
     },
     "X-Plasma-API-Minimum-Version": "6.0",

@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: 2026 haoyn231
 # SPDX-License-Identifier: MIT
-"""厂商 Provider 抽象基类与统一 GPU 快照构造器。"""
+"""Abstract vendor provider and the common GPU snapshot constructor."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ def empty_gpu_snapshot(
     backend: str,
     power_state: str = "active",
 ) -> dict:
-    """构造统一 Schema v2 单卡字典，保证所有键始终存在且缺省传感器为 None。"""
+    """Build a schema v2 per-GPU dict; all keys always exist and missing sensors are None."""
     return {
         "id": device.id,
         "vendor": device.vendor,
@@ -70,11 +70,12 @@ def empty_gpu_snapshot(
         },
         "procs": [],
         "proc_count": 0,
+        "radeontop": None,  # filled in by the AMD provider only
     }
 
 
 class GpuProvider(ABC):
-    """单张 GPU 的零负担采集器基类。"""
+    """Base class of the per-GPU collectors."""
 
     def __init__(self, device: GpuDevice):
         self.device = device
@@ -86,7 +87,7 @@ class GpuProvider(ABC):
         now: float,
         max_procs: int,
     ) -> dict:
-        """采集一帧单卡数据。"""
+        """Collect one frame for this GPU."""
 
     def close(self) -> None:
-        """释放资源（如二期 NVML 句柄）。"""
+        """Release resources (child processes, library handles)."""

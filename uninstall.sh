@@ -2,12 +2,12 @@
 # SPDX-FileCopyrightText: 2026 haoyn231
 # SPDX-License-Identifier: MIT
 #
-# 卸载小组件：删掉 Plasma 包，停掉采集进程，清掉运行时文件。
-# 不会动 Plasma 的配置（面板里残留的 applet 条目需要你自己移除）。
+# Uninstall the widget: remove the Plasma package, stop the daemon and delete runtime files.
+# The Plasma configuration is left alone (remove any leftover applet from the panel yourself).
 
 set -euo pipefail
 
-PLUGIN_ID="org.hao.gputop"
+PLUGIN_ID="org.hao.gputop.radeontop"
 TARGET_ROOT="${XDG_DATA_HOME:-$HOME/.local/share}/plasma/plasmoids"
 TARGET_DIR="$TARGET_ROOT/$PLUGIN_ID"
 SCRIPT="$TARGET_DIR/contents/scripts/gpu-topd.py"
@@ -21,9 +21,11 @@ if command -v kpackagetool6 >/dev/null 2>&1; then
 fi
 rm -rf "$TARGET_DIR"
 
-RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp}/kde-gpu-top"
-rm -rf "$RUNTIME_DIR"
-rm -rf "${XDG_CACHE_HOME:-$HOME/.cache}/kde-gpu-top"
+if [[ -n "${XDG_RUNTIME_DIR:-}" ]]; then
+    rm -rf "$XDG_RUNTIME_DIR/kde-radeontop"
+fi
+rm -rf "/tmp/kde-radeontop-$(id -u)"
+rm -rf "${XDG_CACHE_HOME:-$HOME/.cache}/kde-radeontop"
 
-echo "已卸载 $PLUGIN_ID。"
-echo "如果面板上还留着空位，右键面板 → 编辑模式 → 移除即可。"
+echo "Uninstalled $PLUGIN_ID."
+echo "If an empty slot remains on the panel, right-click it -> edit mode -> remove."

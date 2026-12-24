@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 haoyn231
 // SPDX-License-Identifier: MIT
 //
-// 小数据块：标题在上、数值在下，背景是一层极淡的主题色。
+// Small stat tile: title above value on a very faint theme-coloured background.
 
 import QtQuick
 import QtQuick.Layouts

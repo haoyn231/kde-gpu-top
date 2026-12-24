@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 haoyn231
 // SPDX-License-Identifier: MIT
 //
-// 一行「标题 + 数值 + 进度条」，用于显存占用这类需要看比例的指标。
+// One "title + value + progress bar" row for metrics where the ratio matters.
 
 import QtQuick
 import QtQuick.Layouts
@@ -25,17 +25,18 @@ ColumnLayout {
         spacing: Kirigami.Units.smallSpacing
 
         Text {
+            Layout.fillWidth: true
+            Layout.preferredWidth: 0
+            elide: Text.ElideRight
             text: meter.title
             color: Qt.rgba(meter.textColor.r, meter.textColor.g, meter.textColor.b, 0.62)
             font.pixelSize: Math.round(Kirigami.Units.gridUnit * 0.62)
         }
 
-        Item { Layout.fillWidth: true }
-
         Text {
             text: meter.caption
             visible: text.length > 0
-            color: Qt.rgba(meter.textColor.r, meter.textColor.g, meter.textColor.b, 0.45)
+            color: Qt.rgba(meter.textColor.r, meter.textColor.g, meter.textColor.b, 0.6)
             font.pixelSize: Math.round(Kirigami.Units.gridUnit * 0.62)
         }
 

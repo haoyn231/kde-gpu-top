@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: 2026 haoyn231
 # SPDX-License-Identifier: MIT
-"""Intel GPU 零负担原生采集器：同时支持 i915 与 xe 驱动，完全免 root、零外部工具依赖。"""
+"""Native Intel GPU collector for both i915 and xe; no root and no external tools."""
 
 from __future__ import annotations
 
@@ -23,7 +23,7 @@ from .base import GpuProvider, empty_gpu_snapshot
 
 
 def _find_rapl_uncore_energy_path(powercap_root: str = "/sys/class/powercap") -> Optional[str]:
-    """寻找 Intel 核显对应的 RAPL uncore 能量计数器（需当前用户可读）。"""
+    """Find the RAPL uncore energy counter of an Intel iGPU (must be readable by the user)."""
     if not os.path.isdir(powercap_root):
         return None
     try:
@@ -43,7 +43,7 @@ def _find_rapl_uncore_energy_path(powercap_root: str = "/sys/class/powercap") ->
 
 
 class IntelProvider(GpuProvider):
-    """纯内核接口 Intel GPU 采集器（兼容 i915 与 xe，覆盖核显与 Arc 独显）。"""
+    """Kernel-interface Intel collector (i915 and xe, integrated and Arc GPUs)."""
 
     def __init__(
         self,
@@ -63,7 +63,7 @@ class IntelProvider(GpuProvider):
         self._prev_media_rc6_ms: Optional[int] = None
         self._prev_rapl_uj: Optional[int] = None
         self._prev_hwmon_uj: Optional[int] = None
-        # Linux DRM 核显共享显存上限默认为系统总内存的 50%
+        # Linux DRM limits iGPU shared memory to 50% of system memory by default
         self._shared_total_mib: float = round(read_meminfo_total_mib(meminfo_path) * 0.5, 1)
 
     def _resolve_hwmon(self) -> Optional[str]:
@@ -73,7 +73,7 @@ class IntelProvider(GpuProvider):
         return self._hwmon_dir
 
     def _read_freqs(self) -> Tuple[Optional[float], Optional[float]]:
-        """读取 (act_freq_mhz, max_freq_mhz)，兼容 i915 多 GT、i915 经典路径与 xe 驱动。"""
+        """Return (act_freq_mhz, max_freq_mhz) for i915 multi-GT, classic i915 paths and xe."""
         drm_dir = self.device.drm_dir
         dev_dir = self.device.device_dir
 
@@ -87,7 +87,7 @@ class IntelProvider(GpuProvider):
                 mx = read_int(os.path.join(freq_dir, "rp0_freq"))
             return (float(act) if act is not None else None, float(mx) if mx is not None else None)
 
-        # i915：优先 gt/gt0，回退到 cardX 根路径
+        # i915: prefer gt/gt0, fall back to the cardX root paths
         gt0 = os.path.join(drm_dir, "gt", "gt0")
         act = read_int(os.path.join(gt0, "rps_act_freq_mhz"))
         if act is None:
@@ -98,7 +98,7 @@ class IntelProvider(GpuProvider):
         return (float(act) if act is not None else None, float(mx) if mx is not None else None)
 
     def _read_rc6_busy(self, now: float) -> Tuple[Optional[float], Optional[float]]:
-        """通过 i915 rc6_residency_ms 差值计算硬件级 (gfx_busy%, media_busy%)。"""
+        """Compute hardware (gfx_busy%, media_busy%) from i915 rc6_residency_ms deltas."""
         gt0_rc6 = read_int(os.path.join(self.device.drm_dir, "gt", "gt0", "rc6_residency_ms"))
         if gt0_rc6 is None:
             gt0_rc6 = read_int(os.path.join(self.device.drm_dir, "power", "rc6_residency_ms"))
@@ -122,7 +122,7 @@ class IntelProvider(GpuProvider):
         return gfx_busy, media_busy
 
     def _read_power_w(self, hw: dict, hwmon_dir: Optional[str], now: float) -> Optional[float]:
-        """优先从 hwmon 读独显功耗，其次从 RAPL uncore 读核显功耗。"""
+        """Read dGPU power from hwmon first, otherwise iGPU power from RAPL uncore."""
         # 1) hwmon power1_average / power1_input
         power_w = hw["power"].get("avg")
         if power_w is None:
@@ -130,7 +130,7 @@ class IntelProvider(GpuProvider):
         if power_w is not None:
             return power_w
 
-        # 2) Intel Arc 独显 hwmon 常见 energy1_input（微焦耳累计值）
+        # 2) Intel Arc hwmon usually has energy1_input (cumulative microjoules)
         if hwmon_dir:
             energy_uj = read_int(os.path.join(hwmon_dir, "energy1_input"))
             if energy_uj is not None:
@@ -142,7 +142,7 @@ class IntelProvider(GpuProvider):
                 self._prev_hwmon_uj = energy_uj
                 return watts
 
-        # 3) Intel 核显 RAPL uncore（部分发行版需权限，无权限则跳过返回 None）
+        # 3) Intel iGPU RAPL uncore (needs permission on some distros; None when unreadable)
         if self._rapl_energy_path:
             energy_uj = read_int(self._rapl_energy_path)
             if energy_uj is not None:
@@ -167,13 +167,13 @@ class IntelProvider(GpuProvider):
         backend = f"{self.device.driver or 'intel'}-sysfs+fdinfo"
         snap = empty_gpu_snapshot(self.device, backend=backend, power_state=pstate)
 
-        # D3 / Runtime Suspend 零唤醒保护
+        # D3 / runtime suspend zero-wake protection
         if pstate == "suspended":
             self._prev_ts = now
             return snap
 
-        # 1) 负载：优先使用 DRM fdinfo 统计的真实引擎执行时间（免 root 且不受桌面刷新阻止 RC6 的干扰），
-        #    仅在当前内核不提供 fdinfo 引擎字段时回退到 RC6 活跃度估算。
+        # 1) Load: prefer real engine time from DRM fdinfo (no root, unaffected by desktop redraws
+        #    blocking RC6); fall back to the RC6 estimate only if the kernel has no fdinfo engines.
         rc6_gfx, rc6_media = self._read_rc6_busy(now)
         has_fd_engines = bool(fdinfo and fdinfo.has_engine_stats)
         fd_gfx = fdinfo.total_gfx_pct if fdinfo else 0.0
@@ -182,16 +182,16 @@ class IntelProvider(GpuProvider):
         snap["load"]["gfx"] = round(fd_gfx if has_fd_engines else (rc6_gfx or 0.0), 1)
         snap["load"]["media"] = round(fd_media if has_fd_engines else (rc6_media or 0.0), 1)
 
-        # 2) 频率
+        # 2) Clocks
         act_freq, max_freq = self._read_freqs()
         snap["clk"]["sclk"] = round_or_none(act_freq, 0)
         snap["clk"]["max"] = round_or_none(max_freq, 0)
 
-        # 3) PCIe（独显一般有有效 PCIe 速率，核显为空）
+        # 3) PCIe (dGPUs report a meaningful link; left empty for iGPUs)
         if self.device.gpu_type == "dGPU":
             snap["pcie"] = parse_pcie_link(dev_dir)
 
-        # 4) hwmon & RAPL 传感器
+        # 4) hwmon and RAPL sensors
         hwmon_dir = self._resolve_hwmon()
         hw = read_hwmon_sensors(hwmon_dir)
 
@@ -207,12 +207,12 @@ class IntelProvider(GpuProvider):
         snap["fan"]["max"] = round_or_none(hw["fan"].get("max"), 0)
         snap["power"]["avg"] = round_or_none(self._read_power_w(hw, hwmon_dir, now), 1)
 
-        # 5) 显存 / 共享内存
+        # 5) VRAM / shared memory
         has_local = bool(fdinfo and fdinfo.has_local_vram) or (self.device.gpu_type == "dGPU")
         if has_local:
             vram_used = fdinfo.total_vram_mib if fdinfo else 0.0
             gtt_used = fdinfo.total_gtt_mib if fdinfo else 0.0
-            # 部分 Arc 独显内核暴露 lmem_total_bytes
+            # Some Arc kernels expose lmem_total_bytes
             lmem_bytes = read_int(os.path.join(dev_dir, "lmem_total_bytes"))
             vram_total = round(lmem_bytes / (1024.0 * 1024.0), 1) if lmem_bytes else 0.0
             snap["vram"]["used"] = round(vram_used, 1)
@@ -228,7 +228,7 @@ class IntelProvider(GpuProvider):
             snap["vram"]["gtt_total"] = self._shared_total_mib
             snap["vram"]["shared_only"] = True
 
-        # 6) 进程列表
+        # 6) Process list
         if fdinfo is not None:
             snap["totals"]["vram"] = fdinfo.total_vram_mib if has_local else fdinfo.total_gtt_mib
             snap["totals"]["gtt"] = fdinfo.total_gtt_mib

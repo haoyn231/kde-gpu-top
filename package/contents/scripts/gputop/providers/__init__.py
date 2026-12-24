@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: 2026 haoyn231
 # SPDX-License-Identifier: MIT
-"""各厂商零负担 GPU 采集器包。"""
+"""Per-vendor GPU collectors."""
 
 from .amd import AmdProvider
 from .base import GpuProvider, empty_gpu_snapshot

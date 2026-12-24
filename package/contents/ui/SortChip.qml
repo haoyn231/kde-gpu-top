@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 haoyn231
 // SPDX-License-Identifier: MIT
 //
-// 排序小按钮：当前排序列高亮，并在文字后面显示升/降序箭头。
+// Sort button: highlights the active column and shows an ascending/descending arrow.
 
 import QtQuick
 import org.kde.kirigami as Kirigami

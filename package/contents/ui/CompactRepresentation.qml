@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 haoyn231
 // SPDX-License-Identifier: MIT
 //
-// 面板上的紧凑显示：图标 + GPU 负载 + 显存/共享内存占用。
+// Compact panel view: icon + GPU load + VRAM / shared memory + GTT.
 
 import QtQuick
 import QtQuick.Layouts
@@ -10,89 +10,125 @@ import org.kde.kirigami as Kirigami
 Item {
     id: compact
 
-    // 点具体指标时告诉外面"按哪一列打开进程列表"
+    // Tells the outside which column to sort the process list by when a metric is clicked.
     signal activated(string sortKey)
 
-    property real gfxLoad: 0
-    property real vramPercent: 0
-    property string vramText: ""
-    property bool ready: false
-    property bool suspended: false
-    property bool sharedOnly: false
+    property var gpu: null                  // selected GPU object from the snapshot
+    property string memoryUnit: "percent"   // "percent" or "absolute"
     property bool showIcon: true
     property bool showLoad: true
     property bool showVram: true
+    property bool showGtt: true
     property bool showLabels: true
     property bool vertical: false
 
+    readonly property bool ready: gpu !== null && gpu !== undefined
+    readonly property bool suspended: ready && gpu.power_state === "suspended"
+    readonly property var vram: ready && gpu.vram ? gpu.vram : null
+    readonly property bool sharedOnly: vram !== null && vram.shared_only === true
+    readonly property bool hasGtt: vram !== null && !sharedOnly && vram.gtt_total > 0
+    readonly property real gfxLoad: ready && gpu.load ? (gpu.load.gfx || 0) : 0
+    readonly property real vramPercent: vram !== null && vram.total > 0 ? (vram.used || 0) / vram.total * 100 : 0
+    readonly property real gttPercent: hasGtt ? (vram.gtt_used || 0) / vram.gtt_total * 100 : 0
+    readonly property string vramText: !ready || vram === null ? "—" : memoryText(vram.used, vramPercent)
+    readonly property string gttText: hasGtt ? memoryText(vram.gtt_used, gttPercent) : "—"
+
+    readonly property bool gttVisible: showGtt && hasGtt && !suspended
+    readonly property bool vramVisible: showVram && !suspended
+    // Never collapse to an empty, unclickable widget.
+    readonly property bool primaryVisible: showIcon || showLoad || (!vramVisible && !gttVisible)
+    readonly property int groups: (primaryVisible ? 1 : 0) + (vramVisible ? 1 : 0) + (gttVisible ? 1 : 0)
+
     readonly property color textColor: Kirigami.Theme.textColor
-    readonly property color dimColor: Qt.rgba(textColor.r, textColor.g, textColor.b, 0.5)
-    readonly property color loadColor: suspended ? dimColor
+    readonly property color dimColor: Qt.rgba(textColor.r, textColor.g, textColor.b, 0.6)
+    readonly property color loadColor: suspended || !ready ? dimColor
                                      : (gfxLoad >= 90 ? Kirigami.Theme.negativeTextColor
                                         : (gfxLoad >= 70 ? Kirigami.Theme.neutralTextColor : textColor))
-    readonly property color vramColor: suspended ? dimColor
-                                     : (vramPercent >= 90 ? Kirigami.Theme.negativeTextColor
-                                        : (vramPercent >= 75 ? Kirigami.Theme.neutralTextColor : textColor))
     readonly property int iconSize: Kirigami.Units.iconSizes.small
+
+    function memoryText(usedMib, percent) {
+        return memoryUnit === "absolute" ? ((usedMib || 0) / 1024).toFixed(1) + " G"
+                                         : Math.round(percent) + "%";
+    }
+
+    function memoryColor(percent) {
+        if (suspended || !ready) {
+            return dimColor;
+        }
+        return percent >= 90 ? Kirigami.Theme.negativeTextColor
+             : (percent >= 75 ? Kirigami.Theme.neutralTextColor : textColor);
+    }
 
     implicitWidth: metrics.implicitWidth + Kirigami.Units.smallSpacing * 2
     implicitHeight: vertical
         ? metrics.implicitHeight + Kirigami.Units.smallSpacing
         : Math.max(iconSize, metrics.implicitHeight) + Math.round(Kirigami.Units.smallSpacing * 0.6)
 
-    // 面板布局用的就是这几个附加属性，缺了就会退回图标大小的槽位
-    Layout.preferredWidth: implicitWidth
-    Layout.minimumWidth: implicitWidth
-    Layout.maximumWidth: implicitWidth
+    // The panel layout reads these attached properties; without them it falls back
+    // to an icon-sized slot. A vertical panel dictates the width, so only the
+    // height is fixed there.
+    Layout.fillWidth: vertical
+    Layout.preferredWidth: vertical ? -1 : implicitWidth
+    Layout.minimumWidth: vertical ? 0 : implicitWidth
+    Layout.maximumWidth: vertical ? Number.POSITIVE_INFINITY : implicitWidth
     Layout.preferredHeight: implicitHeight
     Layout.minimumHeight: implicitHeight
     Layout.maximumHeight: implicitHeight
 
-    Accessible.name: ready
-        ? (suspended
-            ? qsTr("GPU 休眠中")
-            : qsTr("GPU %1%，%2 %3").arg(Math.round(gfxLoad)).arg(sharedOnly ? qsTr("共享内存") : qsTr("显存")).arg(vramText))
-        : qsTr("GPU 监视器")
+    Accessible.name: {
+        if (!ready) {
+            return qsTr("GPU monitor");
+        }
+        if (suspended) {
+            return qsTr("GPU suspended");
+        }
+        const parts = [qsTr("GPU %1%").arg(Math.round(gfxLoad)),
+                       (sharedOnly ? qsTr("shared memory %1") : qsTr("VRAM %1")).arg(vramText)];
+        if (hasGtt) {
+            parts.push(qsTr("GTT %1").arg(gttText));
+        }
+        return parts.join(", ");
+    }
     Accessible.role: Accessible.Button
 
     GridLayout {
         id: metrics
         anchors.centerIn: parent
+        width: compact.vertical ? compact.width : implicitWidth
         columns: compact.vertical ? 1 : Math.max(1, compact.groups)
-        columnSpacing: Math.round(Kirigami.Units.smallSpacing * 1.2)
-        rowSpacing: Math.round(Kirigami.Units.smallSpacing * 0.4)
+        columnSpacing: Math.round(Kirigami.Units.smallSpacing * 1.5)
+        rowSpacing: Kirigami.Units.smallSpacing
 
-        // 图标和 GPU 数字算一组：点哪儿都能按 GPU 排序打开
+        // Icon and GPU number form one group: a click anywhere opens sorted by GPU.
         Metric {
-            visible: compact.showIcon || compact.showLoad
-            iconSource: compact.showIcon ? "computer-symbolic" : ""
+            visible: compact.primaryVisible
+            iconSource: compact.showIcon || !compact.showLoad ? "computer-symbolic" : ""
             label: compact.showLoad ? "GPU" : ""
-            valueText: !compact.ready ? "—" : (compact.suspended ? "Zzz" : Math.round(compact.gfxLoad) + "%")
-            valueColor: compact.ready ? compact.loadColor : compact.dimColor
+            valueText: !compact.showLoad ? ""
+                     : (!compact.ready ? "—" : (compact.suspended ? "Zzz" : Math.round(compact.gfxLoad) + "%"))
+            valueColor: compact.loadColor
             sortKey: "gfx"
         }
 
         Metric {
-            visible: compact.showVram && !compact.suspended
+            visible: compact.vramVisible
             label: compact.sharedOnly ? "MEM" : "VRAM"
-            valueText: compact.ready ? compact.vramText : "—"
-            valueColor: compact.ready ? compact.vramColor : compact.dimColor
+            valueText: compact.vramText
+            valueColor: compact.memoryColor(compact.vramPercent)
+            sortKey: "vram"
+        }
+
+        Metric {
+            visible: compact.gttVisible
+            label: "GTT"
+            valueText: compact.gttText
+            valueColor: compact.memoryColor(compact.gttPercent)
             sortKey: "vram"
         }
     }
 
-    readonly property int groups: {
-        let count = 0;
-        if (showIcon || showLoad) {
-            ++count;
-        }
-        if (showVram && !suspended) {
-            ++count;
-        }
-        return count;
-    }
-
-    component Metric: RowLayout {
+    // One metric: a row in horizontal panels, a centred stack in vertical ones.
+    component Metric: GridLayout {
         id: metric
 
         property string iconSource: ""
@@ -101,8 +137,14 @@ Item {
         property color valueColor: compact.textColor
         property string sortKey: "gfx"
 
-        spacing: Math.round(Kirigami.Units.smallSpacing * 0.9)
-        Layout.alignment: Qt.AlignVCenter
+        columns: compact.vertical ? 1 : 3
+        columnSpacing: Math.round(Kirigami.Units.smallSpacing * 0.9)
+        rowSpacing: 0
+        Layout.alignment: Qt.AlignCenter
+        Layout.fillWidth: compact.vertical
+        // On a narrow vertical panel the texts shrink to fit instead of clipping.
+        Layout.minimumWidth: compact.vertical ? 0 : -1
+        Layout.maximumWidth: compact.vertical ? compact.width : Number.POSITIVE_INFINITY
 
         Kirigami.Icon {
             visible: metric.iconSource !== ""
@@ -111,30 +153,49 @@ Item {
             implicitHeight: compact.iconSize
             Layout.preferredWidth: implicitWidth
             Layout.preferredHeight: implicitHeight
-            Layout.alignment: Qt.AlignVCenter
+            Layout.alignment: Qt.AlignCenter
             opacity: compact.ready ? 1 : 0.5
         }
 
         Text {
+            // Without a label a vertical stack of bare percentages is ambiguous,
+            // but that is the user's explicit choice.
             visible: compact.showLabels && metric.label !== ""
             text: metric.label
             font: Kirigami.Theme.smallFont
             color: compact.dimColor
-            Layout.alignment: Qt.AlignVCenter
+            horizontalAlignment: Text.AlignHCenter
+            fontSizeMode: compact.vertical ? Text.HorizontalFit : Text.FixedSize
+            minimumPixelSize: 7
+            minimumPointSize: 5
+            Layout.fillWidth: compact.vertical
+            Layout.minimumWidth: compact.vertical ? 0 : -1
+            Layout.maximumWidth: compact.vertical ? compact.width : Number.POSITIVE_INFINITY
+            Layout.alignment: Qt.AlignCenter
         }
 
         Text {
+            visible: metric.valueText !== ""
             text: metric.valueText
             color: metric.valueColor
+            font.family: Kirigami.Theme.defaultFont.family
+            font.pointSize: Kirigami.Theme.defaultFont.pointSize
             font.features: ({ "tnum": 1 })
-            Layout.alignment: Qt.AlignVCenter
+            horizontalAlignment: Text.AlignHCenter
+            fontSizeMode: compact.vertical ? Text.HorizontalFit : Text.FixedSize
+            minimumPixelSize: 7
+            minimumPointSize: 5
+            Layout.fillWidth: compact.vertical
+            Layout.minimumWidth: compact.vertical ? 0 : -1
+            Layout.maximumWidth: compact.vertical ? compact.width : Number.POSITIVE_INFINITY
+            Layout.alignment: Qt.AlignCenter
         }
 
         HoverHandler {
             cursorShape: Qt.PointingHandCursor
         }
 
-        // TapHandler 而不是 MouseArea：点击可以生效，拖动仍然交给面板
+        // TapHandler rather than MouseArea: clicks work, drags still reach the panel.
         TapHandler {
             acceptedButtons: Qt.LeftButton
             onTapped: compact.activated(metric.sortKey)

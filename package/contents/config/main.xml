@@ -6,23 +6,23 @@
   <kcfgfile name=""/>
 
   <group name="General">
-    <!-- 采样间隔（秒）。同时也是守护进程写快照的间隔。 -->
+    <!-- Sampling interval in seconds; also how often the daemon writes a snapshot. -->
     <entry name="sampleInterval" type="Int">
       <default>1</default>
     </entry>
-    <!-- 当前选中的 GPU 稳定标识（PCI 地址，空字符串表示自动选择第一张卡） -->
+    <!-- Stable id of the selected GPU (PCI address); empty selects the first card. -->
     <entry name="selectedGpuId" type="String">
       <default></default>
     </entry>
-    <!-- 弹窗里最多列出多少个进程 -->
+    <!-- Maximum number of processes listed in the popup. -->
     <entry name="maxProcesses" type="Int">
       <default>12</default>
     </entry>
-    <!-- 默认排序列：vram / gfx / name -->
+    <!-- Default sort column: vram (all GPU memory) / gfx / name. -->
     <entry name="sortKey" type="String">
       <default>vram</default>
     </entry>
-    <!-- 面板上显存的显示方式：percent / absolute -->
+    <!-- How VRAM and GTT are shown on the panel: percent / absolute. -->
     <entry name="vramUnit" type="String">
       <default>percent</default>
     </entry>
@@ -33,6 +33,12 @@
       <default>true</default>
     </entry>
     <entry name="showVram" type="Bool">
+      <default>true</default>
+    </entry>
+    <entry name="showGtt" type="Bool">
+      <default>true</default>
+    </entry>
+    <entry name="showPipeline" type="Bool">
       <default>true</default>
     </entry>
     <entry name="showLabels" type="Bool">

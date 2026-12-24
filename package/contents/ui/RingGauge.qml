@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: 2026 haoyn231
 // SPDX-License-Identifier: MIT
 //
-// 圆形负载表：画一圈底环 + 一段按百分比扫出的弧。
-// 用 Canvas 而不是 Shape，是为了少一层图层、并且能随手做圆头端点。
+// Circular load gauge: a track ring plus an arc swept by percentage.
+// Canvas instead of Shape saves a layer and gives round caps for free.
 
 import QtQuick
 import org.kde.kirigami as Kirigami

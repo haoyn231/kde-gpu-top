@@ -1,20 +1,21 @@
 #!/usr/bin/env python3
 # SPDX-FileCopyrightText: 2026 haoyn231
 # SPDX-License-Identifier: MIT
-"""gpu-topd —— 为 KDE Plasma 6 多显卡监视器（org.hao.gputop）供给零负担数据的采集守护进程。
+"""gpu-topd: the data daemon of the Radeontop GPU Monitor Plasma widget (org.hao.gputop.radeontop).
 
-核心特性：
-- 零外部 CLI 依赖、零子进程 fork：AMD 与 Intel 均直接读内核 sysfs / hwmon / RAPL / DRM fdinfo。
-- D3 休眠零唤醒：读取硬件传感器前先查 power/runtime_status，不唤醒休眠独显。
-- 单进程多卡聚合：一次采集所有发现的 GPU，每张卡独立维护 60 帧历史曲线，弹窗切卡零延迟。
-- 原子写盘：先写同目录临时文件再 os.replace，QML 端用 `cat` 读取永远拿到完整 JSON。
+- AMD and Intel GPUs are read from kernel sysfs / hwmon / RAPL / DRM fdinfo.
+- AMD GPUs additionally get per-block usage from one long-lived radeontop child each.
+- No D3 wake-ups: power/runtime_status is checked before any hardware sensor is read.
+- One process collects every GPU, each with its own 60-frame history.
+- Atomic writes: a temporary file is os.replace()d, so the widget's `cat` always gets full JSON.
 
-行为约定：
-    --ensure      幂等启动。参数没变只打印快照路径；参数变了会重启旧实例。
-    --foreground  前台运行采集循环（一般由 --ensure 拉起）。
-    --stop        停止正在运行的实例。
-    --status      打印实例状态，便于排障。
-    --once        采集一帧写到标准输出，不落盘，方便手工验证。
+Modes:
+    --ensure      Start if needed. Unchanged arguments only print the snapshot path;
+                  changed arguments restart the running instance.
+    --foreground  Run the collection loop (normally started by --ensure).
+    --stop        Stop the running instance.
+    --status      Print the instance state, for troubleshooting.
+    --once        Collect one frame to stdout without writing files.
 """
 
 from __future__ import annotations
@@ -32,7 +33,7 @@ import time
 from collections import deque
 from typing import Dict, List, Optional
 
-# 允许从任意工作目录直接执行该脚本时导入同目录下的 gputop 包
+# Import the sibling gputop package no matter which directory the script is run from
 SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))
 if SCRIPT_DIR not in sys.path:
     sys.path.insert(0, SCRIPT_DIR)
@@ -40,18 +41,19 @@ if SCRIPT_DIR not in sys.path:
 from gputop.discovery import GpuDevice, discover_gpus
 from gputop.fdinfo import FdinfoTracker
 from gputop.providers import AmdProvider, GpuProvider, IntelProvider, NvidiaProvider
+from gputop.radeontop import RadeontopReader, pci_bus
 
-APP_NAME = "kde-gpu-top"
+APP_NAME = "kde-radeontop"
 SCHEMA_VERSION = 2
-HISTORY_LEN = 60          # 每张卡保留最近 60 帧，供弹窗迷你曲线使用
-MAX_PROCESSES = 64        # 每张卡快照里最多保留多少个进程
-GUARD_INTERVAL = 5.0      # 检查 plasmashell / 心跳的间隔
-HEARTBEAT_TIMEOUT = 90.0  # 小组件多久没来 --ensure 就认为已被移除
-REDISCOVER_INTERVAL = 30.0  # 每 30 秒重新检查一次 DRM 设备（支持热插拔 eGPU）
+HISTORY_LEN = 60          # frames kept per GPU for the popup sparklines
+MAX_PROCESSES = 64        # processes kept per GPU in a snapshot
+GUARD_INTERVAL = 5.0      # how often plasmashell and the heartbeat are checked
+HEARTBEAT_TIMEOUT = 90.0  # no --ensure for this long means the widget was removed
+REDISCOVER_INTERVAL = 30.0  # rescan DRM devices (eGPU hotplug)
 
 
 # --------------------------------------------------------------------------- #
-# 路径与文件工具
+# Paths and file helpers
 # --------------------------------------------------------------------------- #
 def base_dir() -> str:
     runtime = os.environ.get("XDG_RUNTIME_DIR", "")
@@ -141,12 +143,13 @@ def pid_alive(pid: int) -> bool:
     return True
 
 
-def read_cmdline(pid: int) -> str:
+def read_argv(pid: int) -> List[str]:
     try:
         with open(f"/proc/{pid}/cmdline", "rb") as handle:
-            return handle.read(4096).replace(b"\0", b" ").decode("utf-8", "replace")
+            raw = handle.read(4096)
     except OSError:
-        return ""
+        return []
+    return [part.decode("utf-8", "surrogateescape") for part in raw.split(b"\0") if part]
 
 
 def plasmashell_running() -> bool:
@@ -179,11 +182,22 @@ def error_snapshot(message: str, hint: str = "") -> dict:
 
 
 # --------------------------------------------------------------------------- #
-# 多卡采集聚合器
+# Multi-GPU collector
 # --------------------------------------------------------------------------- #
-def create_provider(device: GpuDevice) -> Optional[GpuProvider]:
+def percent(used: float, total: float) -> float:
+    return round(used / total * 100.0, 1) if total > 0 else 0.0
+
+
+def create_provider(
+    device: GpuDevice,
+    interval: float = 1.0,
+    radeontop_binary: Optional[str] = "radeontop",
+) -> Optional[GpuProvider]:
     if device.vendor == "amd":
-        return AmdProvider(device)
+        reader = None
+        if radeontop_binary:  # the child is only started by the first collect()
+            reader = RadeontopReader(pci_bus(device.pci), interval=interval, binary=radeontop_binary)
+        return AmdProvider(device, radeontop=reader)
     if device.vendor == "intel":
         return IntelProvider(device)
     if device.vendor == "nvidia" and NvidiaProvider.SUPPORTED:
@@ -192,7 +206,7 @@ def create_provider(device: GpuDevice) -> Optional[GpuProvider]:
 
 
 class MultiGpuCollector:
-    """负责全部 GPU 的发现、零负担采集与独立历史序列维护。"""
+    """Discovers all GPUs, samples them and keeps a history per GPU."""
 
     def __init__(
         self,
@@ -200,15 +214,18 @@ class MultiGpuCollector:
         max_processes: int = MAX_PROCESSES,
         drm_root: str = "/sys/class/drm",
         proc_root: str = "/proc",
+        radeontop_binary: Optional[str] = "radeontop",
     ):
         self.interval = max(0.5, float(interval))
         self.max_processes = max(1, int(max_processes))
         self.drm_root = drm_root
+        self.radeontop_binary = radeontop_binary
         self.fdinfo = FdinfoTracker(proc_root=proc_root)
         self.providers: Dict[str, GpuProvider] = {}
         self.ordered_ids: List[str] = []
         self.gfx_history: Dict[str, deque] = {}
         self.vram_history: Dict[str, deque] = {}
+        self.gtt_history: Dict[str, deque] = {}
         self._last_discover: float = 0.0
 
     def refresh_devices(self, now: Optional[float] = None) -> None:
@@ -219,23 +236,25 @@ class MultiGpuCollector:
 
         for dev in devices:
             if dev.id not in self.providers:
-                provider = create_provider(dev)
+                provider = create_provider(dev, self.interval, self.radeontop_binary)
                 if provider is None:
                     continue
                 self.providers[dev.id] = provider
                 self.gfx_history.setdefault(dev.id, deque(maxlen=HISTORY_LEN))
                 self.vram_history.setdefault(dev.id, deque(maxlen=HISTORY_LEN))
+                self.gtt_history.setdefault(dev.id, deque(maxlen=HISTORY_LEN))
             else:
                 self.providers[dev.id].device = dev
             new_ids.append(dev.id)
             active_set.add(dev.id)
 
-        # 清理已拔出的设备
+        # Forget unplugged devices
         for stale_id in list(self.providers.keys()):
             if stale_id not in active_set:
                 self.providers.pop(stale_id).close()
                 self.gfx_history.pop(stale_id, None)
                 self.vram_history.pop(stale_id, None)
+                self.gtt_history.pop(stale_id, None)
 
         self.ordered_ids = new_ids
         self._last_discover = ts
@@ -247,8 +266,8 @@ class MultiGpuCollector:
 
         if not self.ordered_ids:
             return error_snapshot(
-                "未检测到受支持的 GPU",
-                "确认 amdgpu / i915 / xe 内核驱动已加载：ls /sys/class/drm",
+                "No supported GPU detected",
+                "Check that the amdgpu / i915 / xe kernel driver is loaded: ls /sys/class/drm",
             )
 
         target_pdevs = set(self.ordered_ids)
@@ -266,15 +285,13 @@ class MultiGpuCollector:
             gfx_hist = self.gfx_history[gpu_id]
             vram_hist = self.vram_history[gpu_id]
             gfx_hist.append(snap["load"]["gfx"])
-            vram_pct = (
-                round(snap["vram"]["used"] / snap["vram"]["total"] * 100.0, 1)
-                if snap["vram"]["total"] > 0
-                else 0.0
-            )
-            vram_hist.append(vram_pct)
+            gtt_hist = self.gtt_history[gpu_id]
+            vram_hist.append(percent(snap["vram"]["used"], snap["vram"]["total"]))
+            gtt_hist.append(percent(snap["vram"]["gtt_used"], snap["vram"]["gtt_total"]))
             snap["hist"] = {
                 "gfx": list(gfx_hist),
                 "vram": list(vram_hist),
+                "gtt": list(gtt_hist),
             }
             gpu_snapshots.append(snap)
 
@@ -286,6 +303,14 @@ class MultiGpuCollector:
             "gpus": gpu_snapshots,
         }
 
+    def wait_for_radeontop(self, timeout: float) -> None:
+        """Give the radeontop children started by sample_once() time for a first sample."""
+        deadline = time.monotonic() + timeout
+        for provider in self.providers.values():
+            reader = getattr(provider, "radeontop", None)
+            if reader is not None:
+                reader.wait_for_sample(max(0.0, deadline - time.monotonic()))
+
     def close(self) -> None:
         for provider in self.providers.values():
             provider.close()
@@ -293,7 +318,7 @@ class MultiGpuCollector:
 
 
 # --------------------------------------------------------------------------- #
-# 守护进程主循环
+# Daemon main loop
 # --------------------------------------------------------------------------- #
 class DaemonRunner:
     def __init__(self, options):
@@ -312,7 +337,7 @@ class DaemonRunner:
             sys.stderr.flush()
 
     def _on_signal(self, signum, _frame) -> None:
-        self.log(f"收到信号 {signum}，准备退出")
+        self.log(f"received signal {signum}, exiting")
         self.stop.set()
 
     def run(self) -> int:
@@ -324,7 +349,7 @@ class DaemonRunner:
         try:
             fcntl.flock(lock_handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
-            self.log("另一个实例已持有锁，退出")
+            self.log("another instance holds the lock, exiting")
             return 1
         self.lock_handle = lock_handle
 
@@ -343,10 +368,10 @@ class DaemonRunner:
                 if self.options.guard and t0 >= self.next_guard:
                     self.next_guard = t0 + GUARD_INTERVAL
                     if not plasmashell_running():
-                        self.log("plasmashell 已退出，守护进程退出")
+                        self.log("plasmashell is gone, exiting")
                         break
                     if heartbeat_age() > HEARTBEAT_TIMEOUT:
-                        self.log(f"超过 {HEARTBEAT_TIMEOUT:.0f} 秒没有心跳，小组件可能已被移除，退出")
+                        self.log(f"no heartbeat for {HEARTBEAT_TIMEOUT:.0f} s, the widget was probably removed, exiting")
                         break
 
                 snapshot = self.collector.sample_once(now=t0)
@@ -369,7 +394,7 @@ class DaemonRunner:
 
 
 # --------------------------------------------------------------------------- #
-# 实例管理
+# Instance management
 # --------------------------------------------------------------------------- #
 def child_arguments(options) -> list:
     argv = [
@@ -389,18 +414,29 @@ def daemon_signature(script: str, argv: list) -> str:
     return json.dumps({"script": script, "argv": argv}, sort_keys=True)
 
 
-def is_our_daemon(pid: int) -> bool:
+def recorded_script(signature: str) -> str:
+    """The script path stored in daemon.args, which may differ from ours after a reinstall."""
+    try:
+        return str(json.loads(signature)["script"])
+    except (ValueError, TypeError, KeyError):
+        return ""
+
+
+def is_our_daemon(pid: int, recorded: str = "") -> bool:
+    """Match on the script *path*, so an upstream gpu-topd.py is never taken for ours."""
     if not pid_alive(pid):
         return False
-    cmdline = read_cmdline(pid)
-    return "gpu-topd.py" in cmdline and "--foreground" in cmdline
+    argv = read_argv(pid)
+    scripts = {os.path.realpath(__file__), recorded} - {""}
+    return "--foreground" in argv and any(arg in scripts for arg in argv)
 
 
 def running_daemon():
     state = read_json(args_path(), {}) or {}
     pid = int(state.get("pid") or 0)
-    if is_our_daemon(pid):
-        return pid, state.get("sig", "")
+    signature = state.get("sig", "")
+    if is_our_daemon(pid, recorded_script(signature)):
+        return pid, signature
     return 0, ""
 
 
@@ -437,7 +473,7 @@ def ensure_daemon(options) -> int:
         return 0
     if pid:
         if options.verbose:
-            sys.stderr.write(f"参数变化，重启守护进程 {pid}\n")
+            sys.stderr.write(f"arguments changed, restarting daemon {pid}\n")
         stop_daemon()
 
     ensure_dir(cache_dir())
@@ -465,32 +501,37 @@ def print_status(options) -> int:
     snapshot = read_json(options.out, {}) or {}
     age = ""
     if snapshot.get("ts"):
-        age = f"{max(0.0, time.time() - snapshot['ts']):.1f}s 前"
-    print(f"脚本      : {os.path.realpath(__file__)}")
-    print(f"快照文件  : {options.out}")
-    print(f"守护进程  : {f'运行中 pid={pid}' if pid else '未运行'}")
-    print(f"参数      : {signature or '-'}")
-    print(f"最近一帧  : {age or '-'}")
+        age = f"{max(0.0, time.time() - snapshot['ts']):.1f}s ago"
+    print(f"script     : {os.path.realpath(__file__)}")
+    print(f"snapshot   : {options.out}")
+    print(f"daemon     : {f'running pid={pid}' if pid else 'not running'}")
+    print(f"arguments  : {signature or '-'}")
+    print(f"last frame : {age or '-'}")
     if snapshot:
-        print(f"状态      : {'ok' if snapshot.get('ok') else snapshot.get('error', '?')}")
+        print(f"state      : {'ok' if snapshot.get('ok') else snapshot.get('error', '?')}")
         for gpu in snapshot.get("gpus") or []:
-            mem_label = "共享" if gpu["vram"].get("shared_only") else "显存"
+            mem_label = "shared memory" if gpu["vram"].get("shared_only") else "VRAM"
             print(
                 f"GPU [{gpu['id']}] : {gpu['name']} ({gpu['type']}, {gpu['backend']}) | "
-                f"负载 {gpu['load']['gfx']}% | {mem_label} {gpu['vram']['used']}/{gpu['vram']['total']} MiB"
+                f"load {gpu['load']['gfx']}% | {mem_label} {gpu['vram']['used']}/{gpu['vram']['total']} MiB"
             )
+            radeontop = gpu.get("radeontop")
+            if radeontop:
+                print(f"radeontop  : {'ok' if radeontop.get('available') else radeontop.get('error')}")
     return 0
 
 
 def collect_once(options) -> int:
-    """调试用：采两帧（间隔 0.25s 以算出 RC6 与引擎增量），打印第二帧到 stdout。"""
+    """For debugging: sample two frames (deltas need two) and print the second one."""
     collector = MultiGpuCollector(
-        interval=options.interval,
+        interval=min(options.interval, 1.0),  # radeontop has to report within the wait below
         max_processes=options.max_processes,
     )
     try:
         collector.sample_once(force_rescan=True)
-        time.sleep(0.25)
+        started = time.monotonic()
+        collector.wait_for_radeontop(2.5)
+        time.sleep(max(0.0, 0.25 - (time.monotonic() - started)))
         snapshot = collector.sample_once(force_rescan=False)
     finally:
         collector.close()
@@ -501,19 +542,19 @@ def collect_once(options) -> int:
 
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(
-        description="为 KDE Plasma 多显卡监视器零负担采集 AMD / Intel / NVIDIA GPU 数据",
+        description="Collect AMD / Intel / NVIDIA GPU data for the Radeontop GPU Monitor Plasma widget",
     )
-    parser.add_argument("--ensure", action="store_true", help="确保守护进程在运行（幂等）")
+    parser.add_argument("--ensure", action="store_true", help="make sure the daemon is running (idempotent)")
     parser.add_argument("--foreground", action="store_true", help=argparse.SUPPRESS)
-    parser.add_argument("--stop", action="store_true", help="停止守护进程")
-    parser.add_argument("--status", action="store_true", help="打印守护进程状态")
-    parser.add_argument("--once", action="store_true", help="采集一帧并打印，不落盘")
-    parser.add_argument("--interval", type=float, default=1.0, help="快照写入间隔（秒）")
-    parser.add_argument("--max-processes", type=int, default=MAX_PROCESSES, help="每张卡保留的进程数上限")
-    parser.add_argument("--out", default=snapshot_path(), help="快照文件路径")
-    parser.add_argument("--guard", action="store_true", help="plasmashell 退出后自动结束")
-    parser.add_argument("--frames", type=int, default=0, help="采集 N 帧后退出（调试）")
-    parser.add_argument("--verbose", action="store_true", help="输出调试日志到 stderr")
+    parser.add_argument("--stop", action="store_true", help="stop the daemon")
+    parser.add_argument("--status", action="store_true", help="print the daemon state")
+    parser.add_argument("--once", action="store_true", help="collect one frame and print it without writing files")
+    parser.add_argument("--interval", type=float, default=1.0, help="snapshot interval in seconds")
+    parser.add_argument("--max-processes", type=int, default=MAX_PROCESSES, help="maximum number of processes kept per GPU")
+    parser.add_argument("--out", default=snapshot_path(), help="snapshot file path")
+    parser.add_argument("--guard", action="store_true", help="exit when plasmashell is gone")
+    parser.add_argument("--frames", type=int, default=0, help="exit after N frames (debugging)")
+    parser.add_argument("--verbose", action="store_true", help="write debug messages to stderr")
     return parser.parse_args(argv)
 
 
@@ -524,7 +565,7 @@ def main(argv=None) -> int:
 
     if options.stop:
         stopped = stop_daemon()
-        print("已停止" if stopped else "没有运行中的实例")
+        print("stopped" if stopped else "no running instance")
         return 0
     if options.status:
         return print_status(options)
